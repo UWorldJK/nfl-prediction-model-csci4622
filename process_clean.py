@@ -1,11 +1,9 @@
-# process_clean.py
 import pandas as pd
 import numpy as np
 import os
 
 os.makedirs("data/processed", exist_ok=True)
 
-# ── Load raw data ──────────────────────────────────────────────
 weekly    = pd.read_parquet("data/raw/weekly_stats.parquet")
 rosters   = pd.read_parquet("data/raw/rosters.parquet")
 schedules = pd.read_parquet("data/raw/schedules.parquet")
@@ -13,13 +11,10 @@ snaps     = pd.read_parquet("data/raw/snap_counts.parquet")
 ngs_recv  = pd.read_parquet("data/raw/ngs_receiving.parquet")
 injuries  = pd.read_parquet("data/raw/injuries.parquet")
 
-# Print available columns so we can see what nflreadpy gave us
 print("weekly_stats columns:", weekly.columns.tolist())
 
-# ── Position-specific defensive strength ───────────────────────
 wr_weekly = weekly[weekly['position'] == 'WR'].copy()
 
-# nflreadpy uses 'team' not 'recent_team' on the raw weekly data
 team_col = 'recent_team' if 'recent_team' in wr_weekly.columns else 'team'
 opp_col  = 'opponent_team' if 'opponent_team' in wr_weekly.columns else 'opponent'
 
@@ -48,11 +43,39 @@ def_allowed = def_allowed[[
     'def_wr_targets_allowed_avg4', 'def_wr_yards_allowed_avg4'
 ]]
 
-# ── QB rolling features ────────────────────────────────────────
-# Note: use 'team' here — rename to 'recent_team' happens later on df
+rb_weekly = weekly[weekly['position'] == 'RB'].copy()
+rb_def_allowed = (
+    rb_weekly
+    .groupby(['season', 'week', opp_col])[
+        ['carries', 'rushing_yards', 'targets', 'fantasy_points_ppr']
+    ]
+    .sum()
+    .reset_index()
+    .rename(columns={
+        opp_col:              'recent_team',
+        'carries':            'def_rb_carries_allowed',
+        'rushing_yards':      'def_rb_rush_yds_allowed',
+        'targets':            'def_rb_targets_allowed',
+        'fantasy_points_ppr': 'def_rb_fpts_allowed',
+    })
+    .sort_values(['season', 'recent_team', 'week'])
+)
+
+rb_def_cols = ['def_rb_carries_allowed', 'def_rb_rush_yds_allowed',
+               'def_rb_targets_allowed', 'def_rb_fpts_allowed']
+for col in rb_def_cols:
+    rb_def_allowed[f'{col}_avg4'] = (
+        rb_def_allowed
+        .groupby(['season', 'recent_team'])[col]
+        .transform(lambda x: x.shift(1).rolling(4, min_periods=1).mean())
+    )
+
+rb_def_allowed = rb_def_allowed[
+    ['season', 'week', 'recent_team'] + [f'{c}_avg4' for c in rb_def_cols]
+]
+
 qb_raw = weekly[weekly['position'] == 'QB'].copy()
 
-# Only grab QB stat columns that actually exist in this dataset
 qb_base_cols = ['season', 'week', 'player_id']
 team_col_raw = 'recent_team' if 'recent_team' in qb_raw.columns else 'team'
 qb_base_cols.append(team_col_raw)
@@ -68,7 +91,6 @@ print("QB stat columns found:", qb_stat_cols)
 qb_weekly = qb_raw[qb_base_cols + qb_stat_cols].copy()
 qb_weekly = qb_weekly.sort_values(['player_id', 'season', 'week'])
 
-# Derived rate stats
 if 'completions' in qb_weekly.columns and 'attempts' in qb_weekly.columns:
     qb_weekly['qb_comp_pct'] = (
         qb_weekly['completions'] / qb_weekly['attempts'].replace(0, np.nan)
@@ -78,7 +100,6 @@ if 'passing_yards' in qb_weekly.columns and 'attempts' in qb_weekly.columns:
         qb_weekly['passing_yards'] / qb_weekly['attempts'].replace(0, np.nan)
     )
 
-# Roll whatever derived/raw stats we have
 qb_roll_candidates = ['qb_comp_pct', 'qb_ypa', 'passing_epa', 'dakota', 'passer_rating']
 qb_roll_cols = [c for c in qb_roll_candidates if c in qb_weekly.columns]
 
@@ -88,7 +109,6 @@ for col in qb_roll_cols:
         .transform(lambda x: x.shift(1).ewm(span=3, adjust=False).mean())
     )
 
-# Starting QB = most attempts that week per team
 attempts_col = 'attempts' if 'attempts' in qb_weekly.columns else None
 rolled_cols  = [f'{c}_avg3' for c in qb_roll_cols]
 keep_cols    = ['season', 'week', team_col_raw] + rolled_cols
@@ -108,10 +128,8 @@ else:
         .rename(columns={team_col_raw: 'recent_team'})
     )
 
-# ── Clean NGS receiving ────────────────────────────────────────
 print("NGS receiving columns:", ngs_recv.columns.tolist())
 
-# Find the player ID column — nflreadpy uses different names across versions
 ngs_id_col = next(
     (c for c in ['player_id', 'player_gsis_id', 'gsis_id', 'nflverse_player_id']
      if c in ngs_recv.columns),
@@ -131,7 +149,20 @@ else:
     ngs_clean = ngs_recv[ngs_base].copy().rename(columns={ngs_id_col: 'player_id'})
     print("NGS columns used:", ngs_base)
 
-# ── Injury flag ────────────────────────────────────────────────
+ngs_rush = pd.read_parquet("data/raw/ngs_rushing.parquet")
+ngs_rush_map = {
+    'efficiency':                           'ngs_rush_efficiency',
+    'percent_attempts_gte_eight_defenders': 'ngs_stacked_box_pct',
+    'avg_time_to_los':                      'ngs_time_to_los',
+    'rush_yards_over_expected_per_att':     'ngs_ryoe_per_att',
+}
+ngs_rush_clean = (
+    ngs_rush[ngs_rush['week'] > 0]
+    [['player_gsis_id', 'season', 'week'] + list(ngs_rush_map)]
+    .rename(columns={'player_gsis_id': 'player_id', **ngs_rush_map})
+    .drop_duplicates(subset=['player_id', 'season', 'week'])
+)
+
 if 'player_id' in injuries.columns and 'week' in injuries.columns:
     inj_cols = ['player_id', 'week']
     if 'season' in injuries.columns:
@@ -141,21 +172,18 @@ if 'player_id' in injuries.columns and 'week' in injuries.columns:
         .drop_duplicates()
         .assign(was_injured=1)
     )
-    inj['week'] = inj['week'] + 1  # shift: injured last week
+    inj['week'] = inj['week'] + 1
     if 'season' not in inj.columns:
-        inj['season'] = None  # will be dropped in merge anyway
+        inj['season'] = None
 else:
     inj = pd.DataFrame(columns=['player_id', 'season', 'week', 'was_injured'])
 
-# ── Merge rosters ──────────────────────────────────────────────
 roster_id_col = 'gsis_id' if 'gsis_id' in rosters.columns else 'player_id'
 rosters = rosters.rename(columns={roster_id_col: 'player_id'})
 if 'birth_date' in rosters.columns:
     rosters['age'] = rosters['season'] - pd.to_datetime(rosters['birth_date']).dt.year
 roster_clean = rosters.drop_duplicates(subset=['season', 'player_id'])
 
-# ── Merge snap counts ──────────────────────────────────────────
-# Column names vary by nflreadpy version — handle both
 snap_team_col   = 'team'   if 'team'   in snaps.columns else snaps.columns[1]
 snap_player_col = 'player' if 'player' in snaps.columns else 'player_display_name'
 snap_pct_col    = 'offense_pct' if 'offense_pct' in snaps.columns else 'offense_snaps'
@@ -163,16 +191,31 @@ snap_pct_col    = 'offense_pct' if 'offense_pct' in snaps.columns else 'offense_
 snaps_clean = snaps[['game_id', snap_team_col, snap_player_col, snap_pct_col]].copy()
 snaps_clean.columns = ['game_id', 'recent_team', 'player_display_name', 'snap_pct']
 
-# ── Build home flag ────────────────────────────────────────────
 home_games = (
     schedules[['season', 'week', 'home_team']]
     .rename(columns={'home_team': 'recent_team'})
     .assign(is_home=1)
 )
 
-# ── Main merge ─────────────────────────────────────────────────
+sched = schedules.copy()
+sched['is_dome'] = sched['roof'].isin(['dome', 'closed']).astype(int)
+sched.loc[sched['is_dome'] == 1, 'wind'] = 0
+shared_cols = ['game_id', 'total_line', 'div_game', 'is_dome', 'temp', 'wind']
+home_ctx = sched[shared_cols].assign(
+    recent_team=sched['home_team'],
+    team_spread=sched['spread_line'],
+    implied_team_total=(sched['total_line'] + sched['spread_line']) / 2,
+    rest_days=sched['home_rest'],
+)
+away_ctx = sched[shared_cols].assign(
+    recent_team=sched['away_team'],
+    team_spread=-sched['spread_line'],
+    implied_team_total=(sched['total_line'] - sched['spread_line']) / 2,
+    rest_days=sched['away_rest'],
+)
+game_context = pd.concat([home_ctx, away_ctx], ignore_index=True)
+
 df = weekly.copy()
-# Normalize team column name
 if 'team' in df.columns and 'recent_team' not in df.columns:
     df = df.rename(columns={'team': 'recent_team'})
 
@@ -185,7 +228,10 @@ df = df.merge(snaps_clean,
               how='left', validate='many_to_one')
 df = df.merge(ngs_clean,    on=['player_id', 'season', 'week'], how='left')
 df = df.merge(home_games,   on=['season', 'week', 'recent_team'], how='left')
+df = df.merge(game_context, on=['game_id', 'recent_team'], how='left', validate='many_to_one')
 df = df.merge(def_allowed,  on=['season', 'week', 'recent_team'], how='left')
+df = df.merge(rb_def_allowed, on=['season', 'week', 'recent_team'], how='left')
+df = df.merge(ngs_rush_clean, on=['player_id', 'season', 'week'],   how='left')
 df = df.merge(qb_features,  on=['season', 'week', 'recent_team'], how='left')
 df = df.merge(inj,          on=['player_id', 'season', 'week'],   how='left')
 
@@ -194,14 +240,12 @@ df['was_injured'] = df['was_injured'].fillna(0)
 
 assert not df.duplicated(['player_id', 'game_id']).any(), 'Duplicate player-games'
 
-# ── Filter to skill positions ──────────────────────────────────
 skill_positions = ['QB', 'RB', 'WR', 'TE']
 df = df[df['position'].isin(skill_positions)]
 
 if 'snap_pct' in df.columns:
     df = df[df['snap_pct'].notna()]
 
-# ── Target share and air yards share ──────────────────────────
 if 'targets' in df.columns:
     team_targets = df.groupby(['season', 'week', 'recent_team'])['targets'].transform('sum')
     df['target_share'] = df['targets'] / team_targets.replace(0, np.nan)
@@ -210,7 +254,10 @@ if 'air_yards' in df.columns:
     team_air = df.groupby(['season', 'week', 'recent_team'])['air_yards'].transform('sum')
     df['air_yards_share'] = df['air_yards'] / team_air.replace(0, np.nan)
 
-# ── EWM rolling features (lagged — no leakage) ────────────────
+if 'carries' in df.columns:
+    team_carries = df.groupby(['season', 'week', 'recent_team'])['carries'].transform('sum')
+    df['rush_share'] = df['carries'] / team_carries.replace(0, np.nan)
+
 df = df.sort_values(['player_id', 'season', 'week'])
 
 roll_cols = {
@@ -220,6 +267,16 @@ roll_cols = {
     'target_share':       'target_share',
     'air_yards_share':    'air_yards_share',
     'fantasy_points_ppr': 'fpts',
+    'carries':             'carries',
+    'rushing_yards':       'rush_yds',
+    'rush_share':          'rush_share',
+    'ngs_rush_efficiency': 'ngs_rush_efficiency',
+    'ngs_stacked_box_pct': 'ngs_stacked_box_pct',
+    'ngs_time_to_los':     'ngs_time_to_los',
+    'ngs_ryoe_per_att':    'ngs_ryoe_per_att',
+    'avg_intended_air_yards': 'ngs_intended_air_yds',
+    'avg_separation':         'ngs_separation',
+    'avg_cushion':            'ngs_cushion',
 }
 
 for src_col, prefix in roll_cols.items():
@@ -240,7 +297,6 @@ for src_col, prefix in roll_cols.items():
 
 df['missing_history'] = df['target_ewm3'].isna().astype(int)
 
-# ── Save ───────────────────────────────────────────────────────
 for pos in skill_positions:
     pos_df = df[df['position'] == pos].copy()
     pos_df.to_parquet(f"data/processed/{pos.lower()}_data.parquet", index=False)

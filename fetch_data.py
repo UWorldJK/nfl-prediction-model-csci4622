@@ -4,9 +4,8 @@ import os
 
 os.makedirs("data/raw", exist_ok=True)
 
-SEASONS = list(range(2020, 2025))
-
-# nflreadpy returns Polars DataFrames; .to_pandas() converts for the rest of the pipeline
+SEASONS = list(range(2015, 2026))
+NGS_SEASONS = [s for s in SEASONS if s >= 2016]
 
 print("Fetching weekly player stats...")
 weekly = nfl.load_player_stats(SEASONS).to_pandas()
@@ -34,17 +33,17 @@ injuries.to_parquet("data/raw/injuries.parquet", index=False)
 print(f"  {len(injuries)} rows")
 
 print("Fetching next gen stats (passing)...")
-ngs_pass = nfl.load_nextgen_stats(stat_type='passing', seasons=SEASONS).to_pandas()
+ngs_pass = nfl.load_nextgen_stats(stat_type='passing', seasons=NGS_SEASONS).to_pandas()
 ngs_pass.to_parquet("data/raw/ngs_passing.parquet", index=False)
 print(f"  {len(ngs_pass)} rows")
 
 print("Fetching next gen stats (rushing)...")
-ngs_rush = nfl.load_nextgen_stats(stat_type='rushing', seasons=SEASONS).to_pandas()
+ngs_rush = nfl.load_nextgen_stats(stat_type='rushing', seasons=NGS_SEASONS).to_pandas()
 ngs_rush.to_parquet("data/raw/ngs_rushing.parquet", index=False)
 print(f"  {len(ngs_rush)} rows")
 
 print("Fetching next gen stats (receiving)...")
-ngs_rec = nfl.load_nextgen_stats(stat_type='receiving', seasons=SEASONS).to_pandas()
+ngs_rec = nfl.load_nextgen_stats(stat_type='receiving', seasons=NGS_SEASONS).to_pandas()
 ngs_rec.to_parquet("data/raw/ngs_receiving.parquet", index=False)
 print(f"  {len(ngs_rec)} rows")
 

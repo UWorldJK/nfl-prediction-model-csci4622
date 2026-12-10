@@ -1,19 +1,12 @@
-# predict_week.py
 import pandas as pd
 import numpy as np
 import pickle
 import argparse
 from sklearn.metrics import mean_absolute_error, root_mean_squared_error
 
-POSITION = 'WR'
-
-# ── Load model ─────────────────────────────────────────────────
-with open(f"models/{POSITION.lower()}_model.pkl",   'rb') as f: model   = pickle.load(f)
-with open(f"models/{POSITION.lower()}_imputer.pkl", 'rb') as f: imputer = pickle.load(f)
-features = pd.read_pickle(f"models/{POSITION.lower()}_features.pkl")
-
-# ── Args ───────────────────────────────────────────────────────
 parser = argparse.ArgumentParser()
+parser.add_argument('--position', type=str.upper, choices=['WR', 'RB'], default='WR',
+                    help='Position model to use (default WR)')
 parser.add_argument('--season', type=int, required=True, help='e.g. 2024')
 parser.add_argument('--week',   type=int, required=True, help='e.g. 10')
 parser.add_argument('--min_snaps', type=float, default=0.3,
@@ -21,8 +14,12 @@ parser.add_argument('--min_snaps', type=float, default=0.3,
 parser.add_argument('--top', type=int, default=None,
                     help='Only show top N players by predicted points')
 args = parser.parse_args()
+POSITION = args.position
 
-# ── Load data ──────────────────────────────────────────────────
+with open(f"models/{POSITION.lower()}_model.pkl",   'rb') as f: model   = pickle.load(f)
+with open(f"models/{POSITION.lower()}_imputer.pkl", 'rb') as f: imputer = pickle.load(f)
+features = pd.read_pickle(f"models/{POSITION.lower()}_features.pkl")
+
 df = pd.read_parquet(f"data/processed/{POSITION.lower()}_data.parquet")
 
 week_df = df[(df['season'] == args.season) & (df['week'] == args.week)].copy()
@@ -31,21 +28,18 @@ if week_df.empty:
     print(f"No data found for {args.season} Week {args.week}")
     exit(1)
 
-# Filter out players who barely played
 if 'snap_pct' in week_df.columns:
     week_df = week_df[week_df['snap_pct'] >= args.min_snaps]
 
 print(f"\n{len(week_df)} {POSITION}s found for {args.season} Week {args.week}")
 
-# ── Predict ────────────────────────────────────────────────────
 avail_features = [f for f in features if f in week_df.columns]
 X_imp  = imputer.transform(week_df[avail_features])
-preds  = model.predict(X_imp).clip(min=0)   # floor at 0 — no negative fantasy points
+preds  = model.predict(X_imp).clip(min=0)
 
 week_df = week_df.copy()
 week_df['predicted'] = preds.round(1)
 
-# ── Accuracy (only where we have actuals) ─────────────────────
 has_actual = week_df['fantasy_points_ppr'].notna()
 scored     = week_df[has_actual].copy()
 
@@ -62,23 +56,19 @@ scored['actual'] = scored['fantasy_points_ppr'].round(1)
 scored['error']  = (scored['predicted'] - scored['actual']).round(1)
 scored['abs_err']= scored['error'].abs()
 
-# ── Overall stats ──────────────────────────────────────────────
 mae    = mean_absolute_error(scored['actual'], scored['predicted'])
 rmse   = root_mean_squared_error(scored['actual'], scored['predicted'])
 r2     = 1 - np.sum((scored['actual'] - scored['predicted'])**2) / \
              np.sum((scored['actual'] - scored['actual'].mean())**2)
 
-# How often were we within N points
 within_3  = (scored['abs_err'] <= 3).mean()
 within_5  = (scored['abs_err'] <= 5).mean()
 within_10 = (scored['abs_err'] <= 10).mean()
 
-# Rank accuracy — did we rank the players in the right order?
 scored['pred_rank']   = scored['predicted'].rank(ascending=False).astype(int)
 scored['actual_rank'] = scored['actual'].rank(ascending=False).astype(int)
 rank_corr = scored['pred_rank'].corr(scored['actual_rank'], method='spearman')
 
-# Boom/bust classification (>20 pts = boom, <5 pts = bust)
 scored['actual_tier']    = pd.cut(scored['actual'],
                                   bins=[-np.inf, 5, 12, 20, np.inf],
                                   labels=['Bust (<5)', 'Low (5-12)', 'Mid (12-20)', 'Boom (20+)'])
@@ -87,7 +77,6 @@ scored['pred_tier']      = pd.cut(scored['predicted'],
                                   labels=['Bust (<5)', 'Low (5-12)', 'Mid (12-20)', 'Boom (20+)'])
 tier_accuracy = (scored['actual_tier'] == scored['pred_tier']).mean()
 
-# ── Print results table ────────────────────────────────────────
 display = scored[[
     'player_display_name', 'recent_team',
     'predicted', 'actual', 'error', 'pred_rank', 'actual_rank'
@@ -108,7 +97,6 @@ for _, row in display.iterrows():
           f"{row['predicted']:>5.1f} {row['actual']:>7.1f} "
           f"{row['error']:>+6.1f} {int(row['pred_rank']):>7} {int(row['actual_rank']):>7}{flag}")
 
-# ── Summary stats ──────────────────────────────────────────────
 print(f"\n{'─'*75}")
 print(f"  SUMMARY — {len(scored)} players scored")
 print(f"{'─'*75}")
@@ -121,14 +109,12 @@ print(f"  Within 10 pts:            {within_10:.1%}")
 print(f"  Rank correlation:         {rank_corr:.3f}  (1.0 = perfect ordering)")
 print(f"  Tier accuracy:            {tier_accuracy:.1%}  (Bust/Low/Mid/Boom)")
 
-# Biggest misses
 print(f"\n  Biggest misses:")
 worst = scored.nlargest(3, 'abs_err')[['player_display_name', 'predicted', 'actual', 'error']]
 for _, row in worst.iterrows():
     print(f"    {row['player_display_name']:<25} pred {row['predicted']:.1f}, "
           f"actual {row['actual']:.1f}  ({row['error']:+.1f})")
 
-# Best calls
 print(f"\n  Best predictions (★ = within 2 pts):")
 best = scored.nsmallest(3, 'abs_err')[['player_display_name', 'predicted', 'actual', 'error']]
 for _, row in best.iterrows():
